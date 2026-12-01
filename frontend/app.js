@@ -6,6 +6,9 @@
   let activeStepIndex = 2;
   let speakEnabled = true;
   let lastFocusedBeforeDialog = null;
+  let lastFrameSrc = "";
+  let lastScorecardKey = "";
+  let stateFetchController = null;
 
   let map = null;
   let bhuvanLayer = null;
@@ -115,7 +118,10 @@
     const snap = currentSnapshot();
     if (!snap) return;
     const img = document.getElementById("uav-preview-img");
-    img.src = snap.annotated_frame_b64;
+    if (lastFrameSrc !== snap.annotated_frame_b64) {
+      img.src = snap.annotated_frame_b64;
+      lastFrameSrc = snap.annotated_frame_b64;
+    }
     img.alt = "Annotated UAV frame for " + snap.summary + " with " + snap.detections.length + " tracked detections";
     document.getElementById("uav-caption").textContent =
       snap.summary + " — " + snap.detections.length + " persistent tracks plotted";
@@ -125,6 +131,21 @@
     const snap = currentSnapshot();
     if (!snap) return;
     const sc = snap.georef_scorecard;
+    const scKey =
+      sc.mean_error_m +
+      "|" +
+      sc.median_error_m +
+      "|" +
+      sc.p95_error_m +
+      "|" +
+      sc.max_error_m +
+      "|" +
+      sc.gcp_count +
+      "|" +
+      JSON.stringify(sc.distribution_bins);
+    if (scKey === lastScorecardKey) return;
+    lastScorecardKey = scKey;
+
     const badge = document.getElementById("georef-pass-badge");
     badge.textContent = sc.passes_target ? "PASS <= 10.0m" : "EXCEEDS 10.0m";
     badge.className = sc.passes_target ? "badge badge-pass" : "badge badge-critical";
@@ -692,13 +713,23 @@
   }
 
   async function fetchState(timestep) {
+    if (stateFetchController) stateFetchController.abort();
+    stateFetchController = typeof AbortController !== "undefined" ? new AbortController() : null;
     const url = timestep ? "/api/state?timestep=" + encodeURIComponent(timestep) : "/api/state";
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error("Failed to fetch state");
-    appState = await resp.json();
-    const idx = appState.timestep_labels.indexOf(appState.active_timestep);
-    activeStepIndex = idx >= 0 ? idx : 2;
-    renderAll();
+    try {
+      const resp = await fetch(
+        url,
+        stateFetchController ? { signal: stateFetchController.signal } : undefined
+      );
+      if (!resp.ok) throw new Error("Failed to fetch state");
+      appState = await resp.json();
+      const idx = appState.timestep_labels.indexOf(appState.active_timestep);
+      activeStepIndex = idx >= 0 ? idx : 2;
+      renderAll();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
+    }
   }
 
   async function handleScenarioSwitch(scenarioName) {
@@ -719,7 +750,21 @@
       body: JSON.stringify({ reason: "Commander map toggle" }),
     });
     if (!resp.ok) return;
-    await fetchState();
+    const data = await resp.json();
+    const snap = currentSnapshot();
+    if (!appState || !snap) {
+      await fetchState();
+      return;
+    }
+    appState.road_edges = data.road_edges;
+    snap.routes = data.routes;
+    snap.dispatches = data.dispatches;
+    snap.case_files = data.case_files;
+    snap.debate_feed.push(data.debate_entry);
+    renderRoadsAndRoutes();
+    renderTriageAndSurveillance();
+    renderDebateFeed();
+    renderMapOverlays();
   }
 
   async function handleCommanderDecision(challengeId, action) {
@@ -729,7 +774,21 @@
       body: JSON.stringify({ action: action }),
     });
     if (!resp.ok) return;
-    await fetchState();
+    const data = await resp.json();
+    const snap = currentSnapshot();
+    if (!appState || !snap) {
+      await fetchState();
+      return;
+    }
+    snap.challenges = snap.challenges.map((c) =>
+      c.challenge_id === data.challenge.challenge_id ? data.challenge : c
+    );
+    snap.dispatches = data.dispatches;
+    snap.case_files = data.case_files;
+    snap.debate_feed.push(data.debate_entry);
+    renderTriageAndSurveillance();
+    renderDebateFeed();
+    renderMapOverlays();
   }
 
   async function handleUploadSubmit(evt) {

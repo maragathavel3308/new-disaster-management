@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import functools
 import heapq
 import io
 import json
@@ -67,6 +68,7 @@ def _distort_normalized(x: float, y: float, k1: float, k2: float) -> Tuple[float
     return x * radial, y * radial
 
 
+@functools.lru_cache(maxsize=256)
 def _camera_to_enu_matrix(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
     """
     Build 3x3 rotation matrix from UAV camera frame to local ENU (East, North, Up).
@@ -75,9 +77,9 @@ def _camera_to_enu_matrix(yaw_deg: float, pitch_deg: float, roll_deg: float) -> 
     At nadir (yaw=0 facing North, pitch=-90 straight down, roll=0):
     +x -> East, +y -> South, +z -> Down.
     """
-    yaw = np.deg2rad(yaw_deg)
-    tilt = np.deg2rad(pitch_deg + 90.0)
-    roll = np.deg2rad(roll_deg)
+    yaw = math.radians(yaw_deg)
+    tilt = math.radians(pitch_deg + 90.0)
+    roll = math.radians(roll_deg)
 
     # Nadir alignment: proper SO(3) rotation (det = +1)
     r_nadir = np.array(
@@ -90,7 +92,7 @@ def _camera_to_enu_matrix(yaw_deg: float, pitch_deg: float, roll_deg: float) -> 
     )
 
     # Pitch tilt forward toward North (+tilt around camera x-axis)
-    ct, st = float(np.cos(tilt)), float(np.sin(tilt))
+    ct, st = math.cos(tilt), math.sin(tilt)
     r_pitch = np.array(
         [
             [1.0, 0.0, 0.0],
@@ -101,7 +103,7 @@ def _camera_to_enu_matrix(yaw_deg: float, pitch_deg: float, roll_deg: float) -> 
     )
 
     # Roll around optical axis z_c
-    cr, sr = float(np.cos(roll)), float(np.sin(roll))
+    cr, sr = math.cos(roll), math.sin(roll)
     r_roll = np.array(
         [
             [cr, -sr, 0.0],
@@ -112,7 +114,7 @@ def _camera_to_enu_matrix(yaw_deg: float, pitch_deg: float, roll_deg: float) -> 
     )
 
     # Heading yaw clockwise from North in ENU horizontal plane
-    cy, sy = float(np.cos(yaw)), float(np.sin(yaw))
+    cy, sy = math.cos(yaw), math.sin(yaw)
     r_yaw = np.array(
         [
             [cy, sy, 0.0],
@@ -122,7 +124,9 @@ def _camera_to_enu_matrix(yaw_deg: float, pitch_deg: float, roll_deg: float) -> 
         dtype=np.float64,
     )
 
-    return r_yaw @ r_nadir @ r_pitch @ r_roll
+    rot = r_yaw @ r_nadir @ r_pitch @ r_roll
+    rot.setflags(write=False)
+    return rot
 
 
 def georeference_pixel(
@@ -265,13 +269,25 @@ def evaluate_georef_scorecard(
             )
         )
 
-    err_arr = np.array(errors, dtype=np.float64) if errors else np.array([0.0], dtype=np.float64)
+    err_arr = np.asarray(errors, dtype=np.float64) if errors else np.array([0.0], dtype=np.float64)
+    b0 = b2 = b5 = b8 = b10 = 0
+    for e in errors:
+        if e <= 2.0:
+            b0 += 1
+        elif e <= 5.0:
+            b2 += 1
+        elif e <= 8.0:
+            b5 += 1
+        elif e <= 10.0:
+            b8 += 1
+        else:
+            b10 += 1
     bins = {
-        "0-2m": int(np.sum(err_arr <= 2.0)),
-        "2-5m": int(np.sum((err_arr > 2.0) & (err_arr <= 5.0))),
-        "5-8m": int(np.sum((err_arr > 5.0) & (err_arr <= 8.0))),
-        "8-10m": int(np.sum((err_arr > 8.0) & (err_arr <= 10.0))),
-        ">10m": int(np.sum(err_arr > 10.0)),
+        "0-2m": b0,
+        "2-5m": b2,
+        "5-8m": b5,
+        "8-10m": b8,
+        ">10m": b10,
     }
     mean_err = round(float(np.mean(err_arr)), 2)
 
@@ -323,19 +339,24 @@ class ChennaiRoadNetwork:
         self,
         nodes: Dict[str, RoadNode],
         edges: Dict[str, RoadEdge],
+        adjacency: Optional[Dict[str, List[str]]] = None,
     ) -> None:
         self.nodes = nodes
         self.edges = edges
-        self.adjacency: Dict[str, List[str]] = {nid: [] for nid in nodes}
-        for eid, edge in edges.items():
-            self.adjacency[edge.from_node].append(eid)
-            self.adjacency[edge.to_node].append(eid)
+        if adjacency is not None:
+            self.adjacency = adjacency
+        else:
+            self.adjacency = {nid: [] for nid in nodes}
+            for eid, edge in edges.items():
+                self.adjacency[edge.from_node].append(eid)
+                self.adjacency[edge.to_node].append(eid)
 
     def clone(self) -> "ChennaiRoadNetwork":
-        """Create an independent deep copy of nodes and edges."""
+        """Create an independent copy of mutable road edges while sharing static node/adjacency topology."""
         return ChennaiRoadNetwork(
-            nodes={k: v.model_copy() for k, v in self.nodes.items()},
-            edges={k: v.model_copy(deep=True) for k, v in self.edges.items()},
+            nodes=self.nodes,
+            edges={k: v.model_copy() for k, v in self.edges.items()},
+            adjacency=self.adjacency,
         )
 
     def toggle_road_block(self, edge_id: str, blocked: Optional[bool] = None) -> RoadEdge:
@@ -392,14 +413,17 @@ class ChennaiRoadNetwork:
             if u == end_node:
                 break
 
-            for eid in self.adjacency.get(u, []):
+            for eid in self.adjacency[u]:
                 edge = self.edges[eid]
                 if edge.blocked:
                     continue
                 v = edge.to_node if edge.from_node == u else edge.from_node
                 # Slight flood slowdown penalty on partially inundated passable roads
-                flood_penalty = 1.0 + max(0.0, edge.flood_depth_m) * 0.45
-                weight = edge.travel_time_min * flood_penalty
+                weight = (
+                    edge.travel_time_min
+                    if edge.flood_depth_m <= 0.0
+                    else edge.travel_time_min * (1.0 + edge.flood_depth_m * 0.45)
+                )
                 cand = cur_time + weight
                 if cand < dist.get(v, float("inf")):
                     dist[v] = cand
@@ -475,8 +499,15 @@ class ChennaiRoadNetwork:
         )
 
 
+_BASE_ROAD_NETWORK: Optional[ChennaiRoadNetwork] = None
+
+
 def build_chennai_road_network() -> ChennaiRoadNetwork:
     """Create the preloaded Chennai disaster response road graph + hospitals/schools/shelters."""
+    global _BASE_ROAD_NETWORK
+    if _BASE_ROAD_NETWORK is not None:
+        return _BASE_ROAD_NETWORK.clone()
+
     node_defs = [
         ("hub_egmore", "Egmore Command Hub", "hub", 13.0732, 80.2609),
         ("hub_guindy", "Guindy NDRF Staging Hub", "hub", 13.0067, 80.2206),
@@ -548,7 +579,8 @@ def build_chennai_road_network() -> ChennaiRoadNetwork:
             coordinates=[[n1.lat, n1.lon], [mid_lat, mid_lon], [n2.lat, n2.lon]],
         )
 
-    return ChennaiRoadNetwork(nodes=nodes, edges=edges)
+    _BASE_ROAD_NETWORK = ChennaiRoadNetwork(nodes=nodes, edges=edges)
+    return _BASE_ROAD_NETWORK.clone()
 
 
 def export_detections_geojson(detections: List[DetectionRecord]) -> str:

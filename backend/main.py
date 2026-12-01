@@ -139,7 +139,7 @@ async def analyze_uav_upload(
         if total_read > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="Uploaded image exceeds the 10 MB maximum size limit.")
         chunks.append(chunk)
-    image_bytes = b"".join(chunks)
+    image_bytes = chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
     if len(image_bytes) < 16:
         raise HTTPException(status_code=400, detail="Uploaded file is empty or too small to be a valid image.")
@@ -257,8 +257,7 @@ def commander_briefing(request: BriefingQueryRequest) -> BriefingResponse:
 @app.get("/api/export/geojson")
 def export_geojson() -> Response:
     with _engine_lock:
-        state = _engine.get_state()
-        geojson_str = export_detections_geojson(state.snapshot.detections)
+        geojson_str = export_detections_geojson(_engine.get_active_detections())
     return Response(
         content=geojson_str,
         media_type="application/geo+json",
@@ -269,8 +268,7 @@ def export_geojson() -> Response:
 @app.get("/api/export/csv")
 def export_csv() -> Response:
     with _engine_lock:
-        state = _engine.get_state()
-        csv_str = export_detections_csv(state.snapshot.detections)
+        csv_str = export_detections_csv(_engine.get_active_detections())
     return Response(
         content=csv_str,
         media_type="text/csv; charset=utf-8",

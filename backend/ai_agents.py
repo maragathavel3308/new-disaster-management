@@ -248,12 +248,20 @@ def classify_disaster_image(
     min_c = np.minimum(np.minimum(r, g), b)
     sat = (max_c - min_c) / np.maximum(max_c, 1.0)
 
-    # Spatial gradients in pure NumPy
-    gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
-    gy = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
+    # Spatial gradients in pure NumPy (in-place absolute values minimize temp allocations)
+    gx = np.zeros_like(lum)
+    np.subtract(lum[:, 1:], lum[:, :-1], out=gx[:, 1:])
+    np.abs(gx, out=gx)
+    gy = np.zeros_like(lum)
+    np.subtract(lum[1:, :], lum[:-1, :], out=gy[1:, :])
+    np.abs(gy, out=gy)
     grad_mag = gx + gy
-    mean_grad = float(np.mean(grad_mag))
-    grad_anisotropy = float(abs(np.mean(gx) - np.mean(gy)) / max(1.0, np.mean(gx) + np.mean(gy)))
+
+    inv_pixels = 1.0 / 65536.0
+    gx_mean = float(gx.sum()) * inv_pixels
+    gy_mean = float(gy.sum()) * inv_pixels
+    mean_grad = gx_mean + gy_mean
+    grad_anisotropy = abs(gx_mean - gy_mean) / max(1.0, mean_grad)
 
     # Semantic spectral masks
     fire_mask = (r > 155.0) & (r > g + 22.0) & (r > b + 55.0) & (g > 45.0) & (b < 115.0)
@@ -274,24 +282,29 @@ def classify_disaster_image(
     earth_slide_mask = (r > g + 12.0) & (g > b + 12.0) & (r > 95.0) & (r < 205.0) & (b < 110.0)
     veg_mask = (g > r + 10.0) & (g > b + 12.0) & (g > 55.0)
 
-    fire_frac = float(np.mean(fire_mask))
-    flood_frac = float(np.mean(flood_mask))
-    blue_frac = float(np.mean(water_blue_mask))
-    rubble_frac = float(np.mean(rubble_mask))
-    cloud_frac = float(np.mean(cloud_storm_mask))
-    slide_frac = float(np.mean(earth_slide_mask))
-    veg_frac = float(np.mean(veg_mask))
-    mean_sat = float(np.mean(sat))
-    mean_lum = float(np.mean(lum))
-    smooth_frac = float(np.mean(grad_mag < 12.0))
+    # Fast C-level count_nonzero avoids casting bool masks to float64
+    fire_frac = np.count_nonzero(fire_mask) * inv_pixels
+    flood_frac = np.count_nonzero(flood_mask) * inv_pixels
+    blue_frac = np.count_nonzero(water_blue_mask) * inv_pixels
+    rubble_frac = np.count_nonzero(rubble_mask) * inv_pixels
+    cloud_frac = np.count_nonzero(cloud_storm_mask) * inv_pixels
+    slide_frac = np.count_nonzero(earth_slide_mask) * inv_pixels
+    veg_frac = np.count_nonzero(veg_mask) * inv_pixels
+    mean_sat = float(sat.sum()) * inv_pixels
+    mean_lum = float(lum.sum()) * inv_pixels
+    smooth_frac = np.count_nonzero(grad_mag < 12.0) * inv_pixels
 
     # Diagonal slope gradient asymmetry for landslides (top-left vs bottom-right contrast)
-    tl_brown = float(np.mean(earth_slide_mask[:128, :128]))
-    br_brown = float(np.mean(earth_slide_mask[128:, 128:]))
-    diag_asym = abs(tl_brown - br_brown) + float(np.std([np.mean(earth_slide_mask[:128, :]), np.mean(earth_slide_mask[128:, :])]))
+    inv_quad = 1.0 / (128.0 * 128.0)
+    inv_half = 1.0 / (128.0 * 256.0)
+    tl_brown = np.count_nonzero(earth_slide_mask[:128, :128]) * inv_quad
+    br_brown = np.count_nonzero(earth_slide_mask[128:, 128:]) * inv_quad
+    top_brown = np.count_nonzero(earth_slide_mask[:128, :]) * inv_half
+    bot_brown = np.count_nonzero(earth_slide_mask[128:, :]) * inv_half
+    diag_asym = abs(tl_brown - br_brown) + 0.5 * abs(top_brown - bot_brown)
 
     logits = {
-        "wildfire": 4.8 * fire_frac + 1.8 * float(np.mean(r - b) / 255.0) - 0.6 * blue_frac - 0.4,
+        "wildfire": 4.8 * fire_frac + 1.8 * (float((r - b).sum()) * inv_pixels / 255.0) - 0.6 * blue_frac - 0.4,
         "flood": 3.4 * blue_frac + 2.6 * flood_frac + 0.9 * smooth_frac - 0.9 * rubble_frac - 0.8 * fire_frac - 0.35,
         "earthquake": 3.8 * rubble_frac + 1.6 * min(1.0, mean_grad / 45.0) + 0.9 * (1.0 - min(1.0, mean_sat * 2.5)) - 0.9 * blue_frac - 0.45,
         "cyclone": 2.9 * cloud_frac + 1.8 * grad_anisotropy + 0.8 * float(mean_lum > 145.0 and mean_sat < 0.25) - 0.7 * fire_frac - 0.45,
@@ -343,12 +356,13 @@ def classify_disaster_image(
     else:
         saliency = grad_mag / 80.0
 
-    # Score top 3 64x64 grid cells on the 256x256 analysis canvas
-    cell_scores: List[Tuple[float, int, int]] = []
-    for gy_idx in range(4):
-        for gx_idx in range(4):
-            patch = saliency[gy_idx * 64 : (gy_idx + 1) * 64, gx_idx * 64 : (gx_idx + 1) * 64]
-            cell_scores.append((float(np.mean(patch)), gx_idx, gy_idx))
+    # Vectorized 4x4 grid cell averages in a single NumPy reduction
+    grid_means = saliency.reshape(4, 64, 4, 64).mean(axis=(1, 3))
+    cell_scores: List[Tuple[float, int, int]] = [
+        (float(grid_means[gy_idx, gx_idx]), gx_idx, gy_idx)
+        for gy_idx in range(4)
+        for gx_idx in range(4)
+    ]
     cell_scores.sort(reverse=True)
 
     obj_labels = {
@@ -408,6 +422,10 @@ def classify_disaster_image(
 # Synthetic Annotated UAV Frame Generator (Pillow)
 # ---------------------------------------------------------------------------
 
+_SYNTHETIC_TERRAIN_CACHE: Dict[Tuple[ScenarioName, str], Image.Image] = {}
+_SYNTHETIC_FRAME_CACHE: Dict[Tuple[Any, ...], str] = {}
+
+
 def _draw_detection_overlays(
     canvas: Image.Image,
     detections: List[DetectionRecord],
@@ -454,40 +472,34 @@ def _draw_detection_overlays(
     draw.text((8, h - 16), footer_text[:96], fill=(148, 163, 184))
 
     buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
+    canvas.save(buf, format="PNG", compress_level=2)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def generate_synthetic_uav_frame(
-    scenario_id: ScenarioName,
-    timestep: str,
-    detections: List[DetectionRecord],
-    telemetry: GNSSTelemetry,
-    mean_error_m: float,
-) -> str:
-    """Render an offline synthetic aerial UAV/SAR image annotated with detections."""
+def _get_synthetic_terrain_base(scenario_id: ScenarioName, timestep: str) -> Image.Image:
+    """Build or return cached synthetic aerial terrain canvas for (scenario_id, timestep)."""
+    cache_key = (scenario_id, timestep)
+    cached = _SYNTHETIC_TERRAIN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached.copy()
+
     w, h = 640, 360
     rng = np.random.default_rng({"Before": 10, "T+15m": 20, "T+30m": 30, "T+60m": 40}.get(timestep, 50))
     severity = {"Before": 0.0, "T+15m": 0.35, "T+30m": 0.68, "T+60m": 1.0}.get(timestep, 0.7)
 
-    # Base terrain texture in NumPy
-    base = np.zeros((h, w, 3), dtype=np.uint8)
+    base = np.empty((h, w, 3), dtype=np.uint8)
     if scenario_id == "chennai_flood_sar":
-        base[:, :, 0] = 34
-        base[:, :, 1] = 48
-        base[:, :, 2] = 42
+        base[:, :] = (34, 48, 42)
     elif scenario_id == "earthquake_collapse":
-        base[:, :, 0] = 54
-        base[:, :, 1] = 56
-        base[:, :, 2] = 60
+        base[:, :] = (54, 56, 60)
     else:
-        base[:, :, 0] = 32
-        base[:, :, 1] = 46
-        base[:, :, 2] = 56
+        base[:, :] = (32, 46, 56)
 
     noise = rng.integers(-6, 7, size=(h, w, 3), dtype=np.int16)
-    base = np.clip(base.astype(np.int16) + noise, 0, 255).astype(np.uint8)
-    img = Image.fromarray(base, mode="RGB")
+    arr16 = base.astype(np.int16)
+    arr16 += noise
+    np.clip(arr16, 0, 255, out=arr16)
+    img = Image.fromarray(arr16.astype(np.uint8), mode="RGB")
     draw = ImageDraw.Draw(img)
 
     # Draw urban block grids & arterial roads
@@ -501,7 +513,6 @@ def generate_synthetic_uav_frame(
 
     # Temporal disaster evolution overlays
     if scenario_id == "chennai_flood_sar":
-        # Adyar river / Velachery basin
         river_half = int(26 + severity * 105)
         draw.polygon(
             [
@@ -516,7 +527,6 @@ def generate_synthetic_uav_frame(
             draw.ellipse([120, 165, 340, 310], fill=(32, 82, 122))
     elif scenario_id == "earthquake_collapse":
         if severity > 0.2:
-            # Debris & dust clouds around fault zone
             for cx, cy, rad in [(210, 150, int(25 + severity * 40)), (440, 200, int(20 + severity * 36))]:
                 draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(116, 108, 98))
                 for k in range(0, 360, 45):
@@ -524,7 +534,6 @@ def generate_synthetic_uav_frame(
                     dy = int(math.sin(math.radians(k)) * rad * 0.9)
                     draw.line([(cx, cy), (cx + dx, cy + dy)], fill=(156, 144, 130), width=2)
     else:
-        # Coastal cyclone surge along eastern shoreline
         coast_x = int(520 - severity * 165)
         draw.polygon([(coast_x, 24), (w, 24), (w, h - 22), (coast_x - 45, h - 22)], fill=(26, 78, 120))
         if severity > 0.25:
@@ -532,12 +541,44 @@ def generate_synthetic_uav_frame(
                 y_off = 65 + band * 85
                 draw.arc([coast_x - 90, y_off, w + 40, y_off + 70], 120, 260, fill=(190, 212, 232), width=3)
 
+    _SYNTHETIC_TERRAIN_CACHE[cache_key] = img
+    return img.copy()
+
+
+def generate_synthetic_uav_frame(
+    scenario_id: ScenarioName,
+    timestep: str,
+    detections: List[DetectionRecord],
+    telemetry: GNSSTelemetry,
+    mean_error_m: float,
+) -> str:
+    """Render an offline synthetic aerial UAV/SAR image annotated with detections."""
+    det_sig = tuple(
+        (d.track_id, tuple(d.bbox), d.confidence, d.sar_damage_score) for d in detections
+    )
+    frame_key = (
+        scenario_id,
+        timestep,
+        round(mean_error_m, 2),
+        telemetry.lat,
+        telemetry.lon,
+        telemetry.altitude_m,
+        telemetry.pitch_deg,
+        telemetry.sensor_width_px,
+        telemetry.sensor_height_px,
+        det_sig,
+    )
+    cached_b64 = _SYNTHETIC_FRAME_CACHE.get(frame_key)
+    if cached_b64 is not None:
+        return cached_b64
+
+    img = _get_synthetic_terrain_base(scenario_id, timestep)
     header = f"UAV STREAM | {scenario_id.upper()} | STEP: {timestep} | ALT: {telemetry.altitude_m:.0f}m"
     footer = (
         f"GNSS {telemetry.lat:.4f}N, {telemetry.lon:.4f}E | "
         f"PITCH {telemetry.pitch_deg:.0f}deg | GEOREF MEAN ERR: {mean_error_m:.2f}m (TARGET <=10m)"
     )
-    return _draw_detection_overlays(
+    encoded = _draw_detection_overlays(
         img,
         detections,
         telemetry.sensor_width_px,
@@ -545,6 +586,10 @@ def generate_synthetic_uav_frame(
         header,
         footer,
     )
+    if len(_SYNTHETIC_FRAME_CACHE) >= 64:
+        _SYNTHETIC_FRAME_CACHE.pop(next(iter(_SYNTHETIC_FRAME_CACHE)))
+    _SYNTHETIC_FRAME_CACHE[frame_key] = encoded
+    return encoded
 
 
 def annotate_uploaded_image(
@@ -1519,11 +1564,18 @@ def run_first_hour_pipeline(state: PipelineState) -> PipelineState:
 # Engine State Manager (Scenarios, Live Road Toggles, Commander Decisions, Briefing)
 # ---------------------------------------------------------------------------
 
+_SCENARIO_CACHE: Optional[Dict[ScenarioName, Dict[str, Any]]] = None
+_BASELINE_ROUTES_CACHE: Dict[ScenarioName, Dict[str, List[str]]] = {}
+
+
 class FirstHourEngine:
     """Stateful orchestrator managing scenarios, live rerouting, uploads, and briefing."""
 
     def __init__(self) -> None:
-        self._scenarios = _scenario_definitions()
+        global _SCENARIO_CACHE
+        if _SCENARIO_CACHE is None:
+            _SCENARIO_CACHE = _scenario_definitions()
+        self._scenarios = _SCENARIO_CACHE
         self.scenario_id: ScenarioName = "chennai_flood_sar"
         self.active_timestep: str = "T+30m"
         self.road_network: ChennaiRoadNetwork = build_chennai_road_network()
@@ -1534,7 +1586,14 @@ class FirstHourEngine:
         self._snapshots_by_step: Dict[str, TimeStepSnapshot] = {}
         self.load_scenario("chennai_flood_sar")
 
-    def _compute_baseline_routes(self, scenario_cfg: Dict[str, Any]) -> Dict[str, List[str]]:
+    def get_active_detections(self) -> List[DetectionRecord]:
+        """Return detections for the active snapshot without rebuilding a full response wrapper."""
+        return self._snapshots_by_step[self.active_timestep].detections
+
+    def _compute_baseline_routes(self, scenario_id: ScenarioName, scenario_cfg: Dict[str, Any]) -> Dict[str, List[str]]:
+        cached = _BASELINE_ROUTES_CACHE.get(scenario_id)
+        if cached is not None:
+            return cached
         clean_net = build_chennai_road_network()
         baselines: Dict[str, List[str]] = {}
         for zc in scenario_cfg["zones"]:
@@ -1543,6 +1602,7 @@ class FirstHourEngine:
                 zc["origin_node"], zc["target_node"], route_id, zc["zone_id"]
             )
             baselines[route_id] = plan.edge_ids
+        _BASELINE_ROUTES_CACHE[scenario_id] = baselines
         return baselines
 
     def _build_snapshot_for_step(
@@ -1662,7 +1722,7 @@ class FirstHourEngine:
         self._extra_debate_entries = []
         self._uploaded_analysis = None
         cfg = self._scenarios[scenario_id]
-        self._baseline_routes = self._compute_baseline_routes(cfg)
+        self._baseline_routes = self._compute_baseline_routes(scenario_id, cfg)
 
         self.road_network = build_chennai_road_network()
         for eid in cfg["initial_blocked_by_step"].get(self.active_timestep, []):
