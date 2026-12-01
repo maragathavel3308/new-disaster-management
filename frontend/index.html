@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>First Hour — Agentic AI Disaster Assessment &amp; Emergency Response</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <header class="top-header">
+    <div class="brand-block">
+      <div class="brand-title-row">
+        <span class="status-pill badge-critical" id="header-scenario-badge">ACTIVE INCIDENT</span>
+        <h1>First Hour — Agentic AI Disaster Command</h1>
+      </div>
+      <p class="brand-subtitle" id="scenario-description">
+        Loading Chennai multi-agent assessment state...
+      </p>
+    </div>
+
+    <div class="header-actions">
+      <div class="golden-hour-meter" aria-label="Golden Hour elapsed response clock">
+        <span class="meter-label">GOLDEN HOUR WINDOW</span>
+        <strong id="golden-hour-clock">T+30m / 60m</strong>
+      </div>
+      <a
+        href="/api/export/geojson"
+        class="btn btn-secondary"
+        download="first_hour_detections.geojson"
+        aria-label="Download tracked georeferenced detections as GeoJSON"
+      >
+        Export GeoJSON
+      </a>
+      <a
+        href="/api/export/csv"
+        class="btn btn-secondary"
+        download="first_hour_detections.csv"
+        aria-label="Download tracked georeferenced detections as CSV"
+      >
+        Export CSV
+      </a>
+    </div>
+  </header>
+
+  <nav class="control-bar" aria-label="Scenario, timeline, and map layer controls">
+    <div class="control-group" role="group" aria-label="Disaster scenario presets">
+      <span class="group-label">Scenario:</span>
+      <button
+        type="button"
+        class="btn btn-scenario"
+        data-scenario="chennai_flood_sar"
+        aria-label="Load Chennai Flood SAR scenario"
+        aria-pressed="true"
+      >
+        Chennai Flood (SAR)
+      </button>
+      <button
+        type="button"
+        class="btn btn-scenario"
+        data-scenario="earthquake_collapse"
+        aria-label="Load Urban Earthquake Collapse scenario"
+        aria-pressed="false"
+      >
+        Earthquake Collapse
+      </button>
+      <button
+        type="button"
+        class="btn btn-scenario"
+        data-scenario="coastal_cyclone"
+        aria-label="Load Coastal Cyclone Surge scenario"
+        aria-pressed="false"
+      >
+        Coastal Cyclone
+      </button>
+    </div>
+
+    <div class="control-group timeline-group">
+      <label for="time-slider" class="group-label">
+        Timeline: <strong id="timeline-label">T+30m</strong>
+      </label>
+      <input
+        type="range"
+        id="time-slider"
+        min="0"
+        max="3"
+        step="1"
+        value="2"
+        aria-valuemin="0"
+        aria-valuemax="3"
+        aria-valuenow="2"
+        aria-valuetext="T+30m (30 minutes elapsed)"
+        aria-label="Multi-temporal disaster progression slider from Before to T+60m"
+      />
+      <div class="timeline-ticks" aria-hidden="true">
+        <span>Before</span>
+        <span>T+15m</span>
+        <span>T+30m</span>
+        <span>T+60m</span>
+      </div>
+    </div>
+
+    <div class="control-group layer-toggles" role="group" aria-label="Map overlay toggles">
+      <label class="toggle-chip">
+        <input
+          type="checkbox"
+          id="toggle-bhuvan"
+          aria-label="Toggle ISRO Bhuvan WMS satellite overlay"
+        />
+        <span>ISRO Bhuvan WMS</span>
+      </label>
+      <label class="toggle-chip">
+        <input
+          type="checkbox"
+          id="toggle-sentinel"
+          checked
+          aria-label="Toggle Sentinel extra-surveillance zones overlay"
+        />
+        <span>Surveillance Zones</span>
+      </label>
+      <label class="toggle-chip">
+        <input
+          type="checkbox"
+          id="toggle-pop"
+          checked
+          aria-label="Toggle population density risk overlays"
+        />
+        <span>Population Density</span>
+      </label>
+      <label class="toggle-chip">
+        <input
+          type="checkbox"
+          id="toggle-recheck"
+          checked
+          aria-label="Toggle Devil's Advocate drone re-check paths"
+        />
+        <span>Drone Re-Check Paths</span>
+      </label>
+    </div>
+  </nav>
+
+  <main id="main-content" class="dashboard-grid" tabindex="-1">
+    <section class="primary-column" aria-label="Geospatial operations map, UAV feed, and georeferencing scorecard">
+      <section class="panel map-panel" aria-label="Interactive Chennai tactical map">
+        <div class="panel-header">
+          <h2>Tactical Chennai Map &amp; Live Dijkstra Routing</h2>
+          <span class="panel-hint">Click any road segment on the map or list below to block/unblock &amp; reroute live</span>
+        </div>
+        <div
+          id="map"
+          class="leaflet-container-box"
+          role="application"
+          aria-label="Interactive tactical map showing ISRO Bhuvan WMS layer, Sentinel surveillance zones, population density overlays, clickable roads, rescue routes, and detection pins"
+        ></div>
+        <div class="map-legend" aria-label="Map status legend">
+          <span class="legend-item"><span class="badge badge-pass">CLEAR ROAD</span> Passable corridor</span>
+          <span class="legend-item"><span class="badge badge-critical">BLOCKED</span> Click road to toggle</span>
+          <span class="legend-item"><span class="badge badge-info">RESCUE ROUTE</span> Active Dijkstra path</span>
+          <span class="legend-item"><span class="badge badge-warning">RECHECK PATH</span> Dashed UAV orbit</span>
+          <span class="legend-item"><span class="badge badge-high">EXTRA SURV</span> 10m Sentinel watch</span>
+        </div>
+      </section>
+
+      <div class="subgrid-two">
+        <section class="panel" aria-label="Annotated UAV frame and image analysis upload">
+          <div class="panel-header">
+            <h2>UAV Frame &amp; Sentinel Vision Upload</h2>
+            <span class="badge badge-info" id="upload-class-badge">OFFLINE SCENARIO</span>
+          </div>
+          <figure class="uav-figure">
+            <img
+              id="uav-preview-img"
+              src=""
+              alt="Annotated synthetic UAV disaster assessment frame"
+            />
+            <figcaption id="uav-caption">Synthetic multi-temporal UAV/SAR pass</figcaption>
+          </figure>
+          <form id="upload-form" class="upload-form" aria-label="Upload aerial or satellite frame for disaster classification and georeferencing">
+            <div class="form-row">
+              <label for="uav-file-input" class="field-label">UAV Frame (.jpg, .jpeg, .png, max 10MB)</label>
+              <input
+                type="file"
+                id="uav-file-input"
+                name="file"
+                accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                required
+                aria-label="Select JPEG or PNG UAV image file to analyze"
+              />
+            </div>
+            <div class="telemetry-inputs">
+              <label class="mini-field">
+                <span>Lat</span>
+                <input type="number" step="0.0001" id="tel-lat" value="13.0055" aria-label="UAV latitude in degrees" />
+              </label>
+              <label class="mini-field">
+                <span>Lon</span>
+                <input type="number" step="0.0001" id="tel-lon" value="80.2360" aria-label="UAV longitude in degrees" />
+              </label>
+              <label class="mini-field">
+                <span>Alt (m)</span>
+                <input type="number" step="1" min="10" max="5000" id="tel-alt" value="125" aria-label="UAV altitude in meters" />
+              </label>
+              <label class="mini-field">
+                <span>Pitch</span>
+                <input type="number" step="1" min="-90" max="-15" id="tel-pitch" value="-86" aria-label="Camera pitch angle in degrees" />
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary" aria-label="Analyze uploaded UAV image and update tactical map">
+              Analyze Frame &amp; Georeference
+            </button>
+            <p id="upload-status" class="status-text" role="status" aria-live="polite"></p>
+          </form>
+        </section>
+
+        <section class="panel" aria-label="Live georeferencing accuracy scorecard">
+          <div class="panel-header">
+            <h2>Georeference Scorecard (NumPy Pinhole)</h2>
+            <span class="badge badge-pass" id="georef-pass-badge">TARGET &lt;= 10m</span>
+          </div>
+          <div id="georef-svg-host" class="svg-scorecard-host" aria-label="SVG georeference error distribution scorecard"></div>
+          <div id="georef-metrics-summary" class="metrics-strip"></div>
+        </section>
+      </div>
+
+      <section class="panel" aria-label="Live road block toggle controls and active routes">
+        <div class="panel-header">
+          <h2>Chennai Road Corridors &amp; Active Rescue Routes</h2>
+          <span class="panel-hint">Keyboard-accessible road block toggles</span>
+        </div>
+        <div class="roads-routes-grid">
+          <div>
+            <h3>Road Network Corridors</h3>
+            <ul id="road-list" class="compact-list" aria-label="Road corridors list with block toggle buttons"></ul>
+          </div>
+          <div>
+            <h3>Dijkstra Safe Routes</h3>
+            <ul id="route-list" class="compact-list" aria-label="Computed Dijkstra safe rescue routes"></ul>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <aside class="ops-column" aria-label="8-agent triage, debate feed, and commander briefing">
+      <section class="panel" aria-label="Population-density triage and disaster-matched dispatch">
+        <div class="panel-header">
+          <h2>Triage Ranking &amp; Unit Dispatch</h2>
+          <span class="badge badge-info">POP DENSITY + GOLDEN HOUR</span>
+        </div>
+        <div id="triage-list" class="stack-list"></div>
+      </section>
+
+      <section class="panel" aria-label="Sentinel extra surveillance zones">
+        <div class="panel-header">
+          <h2>Sentinel Extra Surveillance</h2>
+          <span class="badge badge-high">WEIGHTED HAZARD ML</span>
+        </div>
+        <div id="surveillance-list" class="stack-list"></div>
+      </section>
+
+      <section class="panel" aria-label="8-agent debate feed and Devil's Advocate verification">
+        <div class="panel-header">
+          <h2>Agent Debate &amp; Devil's Advocate Feed</h2>
+          <span class="badge badge-warning">CONF &lt; 0.55 AUDIT</span>
+        </div>
+        <div
+          id="debate-feed"
+          class="debate-feed"
+          aria-live="polite"
+          aria-relevant="additions text"
+        ></div>
+      </section>
+
+      <section class="panel" aria-label="Commander voice and text briefing">
+        <div class="panel-header">
+          <h2>Commander Voice / Chat Briefing</h2>
+          <button
+            type="button"
+            id="btn-voice-speak"
+            class="btn btn-tiny"
+            aria-pressed="true"
+            aria-label="Toggle spoken voice readout for briefing responses"
+          >
+            Voice Readout: ON
+          </button>
+        </div>
+        <div class="quick-prompts" role="group" aria-label="Quick commander briefing questions">
+          <button
+            type="button"
+            class="btn btn-chip"
+            data-query="Which route reaches the school/hospital safely?"
+            aria-label="Ask which route reaches the school or hospital safely"
+          >
+            Safe school/hospital route?
+          </button>
+          <button
+            type="button"
+            class="btn btn-chip"
+            data-query="Highest population risk?"
+            aria-label="Ask which zone has the highest population risk"
+          >
+            Highest population risk?
+          </button>
+          <button
+            type="button"
+            class="btn btn-chip"
+            data-query="Any low confidence disputes?"
+            aria-label="Ask about open Devil's Advocate disputes"
+          >
+            Open disputes?
+          </button>
+        </div>
+        <form id="briefing-form" class="briefing-form" aria-label="Ask Commander Briefing assistant">
+          <input
+            type="text"
+            id="briefing-input"
+            maxlength="240"
+            placeholder="Ask: Which route reaches the school/hospital safely?"
+            required
+            aria-label="Commander briefing question input"
+          />
+          <button
+            type="button"
+            id="btn-mic"
+            class="btn btn-secondary"
+            aria-label="Speak briefing question using microphone"
+          >
+            Mic
+          </button>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            aria-label="Submit commander briefing query"
+          >
+            Brief
+          </button>
+        </form>
+        <div id="briefing-output" class="briefing-output" role="status" aria-live="polite">
+          Ready for tactical briefing queries.
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="case-file-dialog" class="case-dialog" aria-modal="true" aria-labelledby="case-dialog-title">
+    <div class="dialog-header">
+      <h2 id="case-dialog-title">Explainable Zone Case File</h2>
+      <button
+        type="button"
+        id="btn-close-dialog"
+        class="btn btn-secondary"
+        aria-label="Close Case File dialog"
+      >
+        Close
+      </button>
+    </div>
+    <div id="case-dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
+  <script src="/app.js"></script>
+</body>
+</html>
